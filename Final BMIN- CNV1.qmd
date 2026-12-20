@@ -1,0 +1,2395 @@
+---
+title: "15DEC26 FINAL 1.0"
+format: html
+editor: visual
+---
+
+## 1. Introduction
+
+Human genetic diversity has been shaped by evolutionary processes such as migration, mutation, genetic drift, and natural selection. Over time, these processes have influenced the frequency and distribution of genetic variants across human populations. Population structure describes how genetic variation is distributed within and among populations. Although single nucleotide polymorphisms (SNPs) are commonly used to study genetic ancestry and population structure, structural variants also contribute to human genetic diversity.
+
+Copy number variations (CNVs) are a type of structural variation in which the number of copies of a DNA segment differs among individuals. Most autosomal regions are present in two copies, one inherited from each parent. However, deletions and duplications can result in fewer or additional copies.
+
+Depending on their location and the genes affected, CNVs can influence gene expression, disease susceptibility, and evolutionary adaptation. Differences in CNV frequencies across populations may also reflect historical migration patterns, genetic drift, and natural selection. However, their variable sizes and complex genomic structures can make them more difficult to identify and characterize than SNPs.
+
+Using data from Handsaker et al. (2015), this project examines 8,659 CNV regions across 849 individuals representing 14 human populations. The analysis investigates the extent to which genome-wide CNV profiles reflect population structure, whether within-population genetic diversity differs among populations, and which genomic regions show significant differences in copy number across populations.
+
+## 1.1. Research questions
+
+- **RQ1:** To what extent do genome-wide CNV profiles distinguish human populations?
+
+- **RQ2:** Does within-population CNV diversity differ among human populations?
+
+- **RQ3:** Which genomic regions exhibit significant differences in copy number distributions among populations?
+
+## 2.Data import
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(tibble)
+library(vegan)
+library(scales)
+# Import datasets
+samples <- read.csv("finalsamples.csv")
+regions <- read.csv("finalregions.csv")
+copy_numbers <- read.csv("finalcopy_numbers.csv",
+                         check.names = FALSE)
+#finalsamples.csv — Individual and population information
+#finalregions.csv — Genomic locations and CNV characteristics
+#finalcopy_numbers.csv — Copy number measurements for each individual
+# dimensions
+dim(samples)
+dim(regions)
+dim(copy_numbers)
+# Preview of individual and genomic region information, copy number measurements
+head(samples)
+head(regions)
+copy_numbers[1:6, 1:6]
+#  distribution across populations
+table(samples$population)
+table(samples$superpopulation)
+```
+
+## 3. Cleaning and removing 
+
+```{r}
+# Removing duplicates
+samples <- unique(samples)
+regions <- unique(regions)
+copy_numbers <- unique(copy_numbers)
+
+#  individual and genomic region with unique identifier
+stopifnot(
+  !anyDuplicated(samples$sample_id),
+  !anyDuplicated(regions$cnv_id),
+  !anyDuplicated(copy_numbers$cnv_id),
+  !anyDuplicated(colnames(copy_numbers)[-1])
+)
+stopifnot(
+  setequal(samples$sample_id, colnames(copy_numbers)[-1]),
+  setequal(regions$cnv_id, copy_numbers$cnv_id)
+)
+
+# Organize of matrix: for copy number measurements into a matrix, Rows (represent genomic regions,columns represent individuals, values represent DNA copy numbers)
+cn <- as.matrix(
+  copy_numbers[
+    match(regions$cnv_id, copy_numbers$cnv_id),
+    samples$sample_id,
+    drop = FALSE
+  ]
+)
+
+# Assigning genomic region identifiers as row names#
+rownames(cn) <- regions$cnv_id
+stopifnot(is.numeric(cn))
+dim(cn)
+cn[1:10, 1:5]
+
+#Distribution and range of copy numbers
+summary(as.vector(cn))
+range(cn, na.rm = TRUE)
+table(cn, useNA = "ifany")
+original_individuals <- ncol(cn)
+original_regions <- nrow(cn)
+original_missing <- sum(is.na(cn))
+```
+
+## 2.1Cleaning duplicates and outlyers verification
+
+```{r}
+#Clean data 
+# Check and remove for duplicate rows
+sum(duplicated(samples))
+sum(duplicated(regions))
+sum(duplicated(copy_numbers))
+samples <- distinct(samples)
+regions <- distinct(regions)
+copy_numbers <- distinct(copy_numbers)
+# Check for duplicate identifiers
+sum(duplicated(samples$sample_id))
+sum(duplicated(regions$cnv_id))
+sum(duplicated(copy_numbers$cnv_id))
+stopifnot(
+  !anyDuplicated(samples$sample_id),
+  !anyDuplicated(regions$cnv_id),
+  !anyDuplicated(copy_numbers$cnv_id),
+  !anyDuplicated(colnames(copy_numbers)[-1])
+)
+#Matching sample and genomic region identifiers and set by medatada regio 
+stopifnot(
+  setequal(
+    samples$sample_id,
+    colnames(copy_numbers)[-1] ))
+stopifnot(
+  setequal(
+    regions$cnv_id,
+    copy_numbers$cnv_id ))
+
+copy_numbers <- copy_numbers[
+  match(regions$cnv_id, copy_numbers$cnv_id),
+]
+# Create CNV matrix
+cn_matrix <- as.matrix(
+  copy_numbers[, samples$sample_id, drop = FALSE]
+)
+# to add and assign genomic region identifiers
+rownames(cn_matrix) <- regions$cnv_id
+dim(cn_matrix)
+stopifnot(
+  is.numeric(cn_matrix),
+  identical(colnames(cn_matrix), samples$sample_id),
+  identical(rownames(cn_matrix), regions$cnv_id)
+)
+
+#values and  empty /y invalid copy number values
+sum(is.na(samples))
+sum(is.na(regions))
+sum(is.na(cn_matrix))
+invalid_values <- !is.na(cn_matrix) &
+  (!is.finite(cn_matrix) |
+     cn_matrix < 0 |
+     cn_matrix != floor(cn_matrix))
+
+sum(invalid_values)
+# Replace invalid values with NA
+cn_matrix[invalid_values] <- NA
+table(regions$variant_filter, useNA = "ifany")
+# Retain regions passing quality control
+pass_regions <- regions$variant_filter %in% "PASS"
+
+regions <- regions[pass_regions, ]
+cn_matrix <- cn_matrix[pass_regions, , drop = FALSE]
+
+# Retain samples with complete population information and no more than 5% missing measurements
+keep_samples <- complete.cases(samples) &
+  samples$population != "" &
+  samples$superpopulation != "" &
+  colMeans(is.na(cn_matrix)) <= 0.05
+
+samples <- samples[keep_samples, ]
+cn_matrix <- cn_matrix[, keep_samples, drop = FALSE]
+
+#Remove genomic regions without variation
+#Genomic regions with identical copy numbers across all individuals provide no information about population differences and were excluded
+
+#variance for each genomic region
+region_variance <- apply(
+  cn_matrix,
+  1,
+  var,
+  na.rm = TRUE
+)
+
+# Retain variable regions in h acceptable missingness
+keep_regions <- rowMeans(is.na(cn_matrix)) <= 0.05 &
+  is.finite(region_variance) &
+  region_variance > 0
+cn_clean <- cn_matrix[keep_regions, , drop = FALSE]
+regions <- regions[keep_regions, ]
+# Convert population variables to factors
+samples$population <- factor(samples$population)
+samples$superpopulation <- factor(
+  samples$superpopulation)
+```
+
+```{r}
+#removin outliers
+# Calculate mean copy number per individual and outliers using the IQR method
+samples$mean_cn <- colMeans(
+  cn_clean,
+  na.rm = TRUE
+)
+outlier_values <- boxplot.stats(
+  samples$mean_cn
+)$out
+samples$outlier <- samples$mean_cn %in% outlier_values
+
+# Number of potential outliers/ Distribution of outliers by population
+table(samples$outlier)
+table(samples$population, samples$outlier)
+
+# Visualize potential outliers
+ggplot(samples, aes(x = "", y = mean_cn)) +
+  geom_boxplot(
+    fill = "#CCD8E8",
+    color = "#172F52",
+    outlier.color = "#B23A48",
+    outlier.size = 2.5
+  ) +
+  labs(
+    title = "Distribution of Mean Copy Number per Individual",
+    x = NULL,
+    y = "Mean Copy Number"
+  )
+
+#final clean 
+# check dimensions and alignment between datasets
+dim(cn_clean)
+stopifnot(
+  identical(colnames(cn_clean), samples$sample_id),
+  identical(rownames(cn_clean), regions$cnv_id)
+)
+
+# Summarize cleaned dataset
+qc_summary <- data.frame(
+  Metric = c(
+    "Individuals",
+    "Genomic regions",
+    "Populations",
+    "Missing measurements",
+    "Potential outliers"
+  ),
+  
+  Value = c(
+    ncol(cn_clean),
+    nrow(cn_clean),
+    n_distinct(samples$population),
+    sum(is.na(cn_clean)),
+    sum(samples$outlier)  ))
+knitr::kable(
+  qc_summary,
+  caption = "Dataset characteristics after quality control"
+)
+```
+
+## 4. Data Analysis
+
+```{r}
+#4.1 MAP AND DATA POINTS PER INDIVIDUAL. SUPERPOP. POP 
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(knitr)
+library(maps)
+#4.1. Population Descriptions and Geographic Origins:14 populations in four major superpopulations.- population reference geographic and demographic context for each population.
+
+# Assi Colors to each superpopulation and  population descriptions
+pop_colors <- c(
+  "AFR" = "#C65D57",
+  "AMR" = "#D9A441",
+  "ASN" = "#4C956C",
+  "EUR" = "#457B9D"
+)
+
+theme_set(theme_minimal(base_size = 13))
+population_info <- data.frame(
+  
+  population = c(
+    "ASW", "LWK", "YRI",
+    "CLM", "MXL", "PUR",
+    "CHB", "CHS", "JPT",
+    "CEU", "FIN", "GBR", "IBS", "TSI"
+  ),
+
+  description = c(
+    "African ancestry in Southwest USA",
+    "Luhya in Webuye, Kenya",
+    "Yoruba in Ibadan, Nigeria",
+    "Colombians in Medellin, Colombia",
+    "Mexican ancestry in Los Angeles, USA",
+    "Puerto Ricans in Puerto Rico",
+    "Han Chinese in Beijing, China",
+    "Southern Han Chinese, China",
+    "Japanese in Tokyo, Japan",
+    "Utah residents with European ancestry",
+    "Finnish in Finland",
+    "British in England and Scotland",
+    "Iberian population in Spain",
+    "Toscani in Italy"
+  )
+)
+
+#C, descriptions and sample sizes
+population_counts <- samples %>%
+  count(superpopulation, population, name = "Individuals")
+population_table <- population_counts %>%
+  left_join(population_info, by = "population") %>%
+  select(superpopulation, population, description, Individuals) %>%
+  arrange(superpopulation, population)
+#TABLE DISPLAY
+kable(
+  population_table,
+  col.names = c(
+    "Superpopulation",
+    "Population",
+    "Description",
+    "Individuals"
+  ),
+  caption = "Population characteristics and geographic origins"
+)
+
+#4.2. Geographic Distribution of Sampled Populations:Map of the sampled populations and the  distribution across different regions of the world
+# Geographic coordinates,with population counts,# Load world map coordinates,geographic distribution map
+population_info$longitude <- c(
+  -112, 35, 4,
+  -76, -118, -66,
+  116, 113, 140,
+  -112, 25, -2, -4, 11
+)
+
+population_info$latitude <- c(
+  33, 0, 7,
+  6, 34, 18,
+  40, 23, 36,
+  41, 60, 53, 40, 44
+)
+
+map_data_cnv <- population_counts %>%
+  left_join(population_info, by = "population")
+world <- map_data("world")
+
+ggplot() + geom_polygon( data = world, aes(x = long, y = lat, group = group), fill = "grey90", color = "white",
+    linewidth = 0.2
+  ) +
+  
+  geom_point(
+    data = map_data_cnv,
+    aes(   x = longitude,  y = latitude,  color = superpopulation
+    ),
+    size = 4,
+    alpha = 0.9
+  ) +
+  
+  geom_text(
+    data = map_data_cnv,  aes(    x = longitude,    y = latitude,   label = population
+    ),
+    nudge_y = 6,
+    size = 3.2,
+    fontface = "bold"
+  ) +
+  
+  scale_color_manual(values = pop_colors) +
+  
+  coord_quickmap(   xlim = c(-150, 165),   ylim = c(-50, 80) ) +
+  
+  labs(   title = "Geographic Distribution of Sampled Populations",
+    subtitle = "Populations represented in the 1000 Genomes Project dataset", color = "Superpopulation",
+    caption = "Points represent approximate sampling locations."
+  ) +
+  
+theme_void() +
+ theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold"),
+    plot.caption = element_text(color = "grey40")
+  )
+
+#################################
+#4.3.Sample Size by Population and Superpopulation:number of individuals in each population and superpopulation
+
+# People by population
+population_counts <- samples %>%
+  count(superpopulation, population, name = "Individuals") %>%
+  arrange(superpopulation, population)
+
+# superpopulation
+population_counts$population <- factor(
+  population_counts$population,
+  levels = population_counts$population
+)
+
+# Plot SS
+ggplot(
+population_counts,
+aes(
+    x = population,
+    y = Individuals,
+    fill = superpopulation )) +
+ geom_col(width = 0.75) +
+  
+  geom_text(
+    aes(label = Individuals),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+scale_fill_manual(values = pop_colors) +
+  
+scale_y_continuous( expand = expansion(mult = c(0, 0.12))) +
+   labs(title = "Sample Size by Population",    x = "Population",   y = "Number of Individuals",   fill = "Superpopulation",
+    caption = "Bar heights represent the number of individuals after quality control."
+  ) +
+  
+  theme(  legend.position = "bottom",  plot.title = element_text(face = "bold"),  panel.grid.major.x = element_blank()
+  )
+# percentage by superpopulation and popualtion
+superpop_counts <- samples %>%
+  count(superpopulation, name = "Individuals") %>%
+  mutate(
+    Percentage = round(Individuals / sum(Individuals) * 100, 2)
+  )
+
+# Display summary table
+kable(
+  superpop_counts, col.names = c(   "Superpopulation",   "Individuals",   "Percentage (%)"
+  ), caption = "Distribution of individuals by superpopulation"
+)
+# Plot sample sizes by superpopulation
+ggplot(
+  superpop_counts,
+  aes(  x = superpopulation,  y = Individuals, fill = superpopulation)) +
+   geom_col(width = 0.65) +
+ geom_text(  aes(label = Individuals),  vjust = -0.5,  size = 4) +
+ scale_fill_manual(values = pop_colors) +scale_y_continuous(  expand = expansion(mult = c(0, 0.12))
+  ) +
+  
+labs( title = "Sample Size by Superpopulation",  x = "Superpopulation",  y = "Number of Individuals",  caption = "Sample sizes vary across superpopulations."
+  ) +
+  theme(legend.position = "none", plot.title = element_text(face = "bold"), panel.grid.major.x = element_blank()
+  )
+
+########################################################
+
+#4.4. Distribution of CNVs Across Chromosomes
+#Which chromosomes contain the largest and smallest numbers of identified CNV region: number of CNV regions on each chromosome was calculated to examine the distribution of structural variation across the 22 autosomal chromosomes.
+
+#  CNV regions on each chromosome
+chromosome_counts <- regions %>%
+  count(chromosome, name = "CNV_regions")
+chromosome_counts$chromosome <- factor(
+  chromosome_counts$chromosome,
+  levels = 1:22)
+
+chromosome_counts <- chromosome_counts %>%
+  arrange(chromosome)
+
+# Calculate percentage of CNV regions
+chromosome_counts <- chromosome_counts %>%
+  mutate(
+    Percentage = round(CNV_regions / sum(CNV_regions) * 100, 2) )
+kable(chromosome_counts,col.names = c(   "Chromosome",  "Number of CNV Regions",  "Percentage (%)"
+  ),
+  caption = "Distribution of CNV regions across autosomal chromosomes"
+)
+
+# Plot CNV regions per chromosome
+ggplot(
+  chromosome_counts,
+  aes(x = chromosome, y = CNV_regions)
+) +  geom_col(    fill = "#457B9D",    width = 0.75  ) +
+  
+geom_text(  aes(label = CNV_regions),  vjust = -0.5,  size = 3 ) +
+  
+scale_y_continuous( expand = expansion(mult = c(0, 0.12)) ) +
+
+labs(
+ title = "Distribution of CNV Regions Across Chromosomes",
+ x = "Chromosome",  y = "Number of CNV Regions",  caption = "Counts represent distinct CNV regions identified on each chromosome."
+  ) +
+  
+ theme( plot.title = element_text(face = "bold"), panel.grid.major.x = element_blank()
+  )
+
+```
+
+```{r}
+
+# try 
+# 4.4.2Chromosome lengths in base pairs (GRCh37)
+chromosome_lengths <- data.frame(
+  chromosome = factor(1:22, levels = 1:22),
+  
+  length_bp = c(
+    249250621, 243199373, 198022430, 191154276,
+    180915260, 171115067, 159138663, 146364022,
+    141213431, 135534747, 135006516, 133851895,
+    115169878, 107349540, 102531392, 90354753,
+    81195210, 78077248, 59128983, 63025520,
+    48129895, 51304566
+  )
+)
+
+# pairs and mb/ chromosome lengths and CNV counts/ Calculate CNV density
+chromosome_lengths <- chromosome_lengths %>%
+  mutate(length_mb = length_bp / 1000000)
+chromosome_density <- chromosome_counts %>%
+  left_join(chromosome_lengths, by = "chromosome")
+chromosome_density <- chromosome_density %>%
+  mutate(CNV_density = CNV_regions / length_mb)
+
+##Rseults
+chromosome_density %>%
+  select(chromosome, CNV_regions, length_mb, CNV_density) %>%
+  kable(
+    digits = 2,
+    col.names = c(
+      "Chromosome",
+      "CNV Regions",
+      "Chromosome Length (Mb)",
+      "CNV Regions per Mb"
+    ),
+    caption = "CNV density adjusted for chromosome length"
+  )
+#utosomal CNV density
+average_density <- sum(chromosome_density$CNV_regions) /
+  sum(chromosome_density$length_mb)
+
+# Plot CNV density across chromosomes
+ggplot(chromosome_density, aes(x = chromosome, y = CNV_density)) +
+  
+geom_col(  fill = "#2A9D8F",  width = 0.75  ) +
+  
+ geom_text(  aes(label = round(CNV_density, 2)),  vjust = -0.5,  size = 3
+ ) +
+ geom_hline( yintercept = average_density,  color = "#E76F51",linetype = "dashed", linewidth = 0.8 ) +scale_y_continuous(  expand = expansion(mult = c(0, 0.15))
+  ) +
+  
+labs(
+ title = "CNV Density Across Autosomal Chromosomes",
+ subtitle = "Adjusted for differences in chromosome length",
+x = "Chromosome", y = "CNV Regions per Megabase (Mb)", caption = "The dashed line represents the overall autosomal CNV density."
+  ) +
+  
+theme_minimal() +
+  theme(  plot.title = element_text(face = "bold"),  panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+#4.4.2. Relationship Between Chromosome Length and CNV Count: 
+# Spearman correlation test was used to evaluate whether larger chromosomes tend to contain more CNV regions.
+chromosome_correlation <- cor.test( chromosome_density$length_mb, chromosome_density$CNV_regions,method = "spearman",exact = FALSE
+)
+
+# Display results
+chromosome_correlation
+ggplot(chromosome_density, aes(x = length_mb, y = CNV_regions)) +
+  
+geom_point(  color = "#457B9D",  size = 3) +
+ geom_text(  aes(label = chromosome),  vjust = -0.8,  size = 3
+  ) +
+  
+  geom_smooth(  method = "lm",  formula = y ~ x,  color = "#E76F51",  se = FALSE,
+    linetype = "dashed"
+  ) +
+  
+  labs(  title = "Relationship Between Chromosome Length and CNV Count",  x = "Chromosome Length (Mb)",
+  y = "Number of CNV Regions",
+ caption = "Each point represents one autosomal chromosome."
+  ) +
+  
+ theme_minimal() +
+theme( plot.title = element_text(face = "bold")
+  )
+```
+
+```{r}
+#4.5. Distribution of Copy Number Frequencies:frequency of each observed copy number was calculated across all individuals and genomic regions.characterize the extent of copy number variation and distinguish common copy number states from rare observations.
+# Calculate descriptive statistics:Frequency of each copy number
+cn_summary <- data.frame(
+  
+  Statistic = c(
+    "Minimum",
+    "First Quartile",
+    "Median",
+    "Mean",
+    "Third Quartile",
+    "Maximum",
+    "Standard Deviation"
+  ),
+  
+  Value = c(
+    min(cn_clean, na.rm = TRUE),
+    quantile(cn_clean, 0.25, na.rm = TRUE),
+    median(cn_clean, na.rm = TRUE),
+    mean(cn_clean, na.rm = TRUE),
+    quantile(cn_clean, 0.75, na.rm = TRUE),
+    max(cn_clean, na.rm = TRUE),
+    sd(as.vector(cn_clean), na.rm = TRUE)
+  )
+)
+
+# Display descriptive statistics
+kable(
+  cn_summary,
+  digits = 3,
+  row.names = FALSE,
+  caption = "Descriptive statistics of copy number measurements"
+)
+# Count the frequency of each copy number
+cn_frequency <- as.data.frame(table(cn_clean))
+
+# Rename columns
+colnames(cn_frequency) <- c("Copy_number", "Frequency")
+
+# Convert copy number to numeric
+cn_frequency$Copy_number <- as.numeric(
+  as.character(cn_frequency$Copy_number)
+)
+
+# Calculate percentages
+cn_frequency <- cn_frequency %>%
+  mutate(
+    Percentage = round(Frequency / sum(Frequency) * 100, 5)
+  )
+
+# Display frequency table
+kable(
+  cn_frequency,
+  col.names = c(
+    "Copy Number",
+    "Frequency",
+    "Percentage (%)"
+  ),
+  caption = "Frequency of observed copy number states"
+)
+
+#4.5.3Copy number distribution plot:relative frequency of copy number states across the dataset, including rare high-copy-number observations.
+# Classify copy number states
+cn_frequency <- cn_frequency %>%
+  mutate(
+    Category = case_when(
+      Copy_number < 2 ~ "Below two copies",
+      Copy_number == 2 ~ "Two copies",
+      Copy_number > 2 ~ "Above two copies"
+    )
+  )
+
+# Plot copy number frequencies
+ggplot(
+  cn_frequency,
+  aes(
+    x = Copy_number,
+    y = Frequency,
+    color = Category
+  )
+) +
+  
+  geom_point(size = 4) +
+  
+  scale_y_log10(
+    labels = scales::label_comma()
+  ) +
+  
+  scale_x_continuous(
+    breaks = cn_frequency$Copy_number
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Below two copies" = "#C65D57",
+      "Two copies" = "#9CA3AF",
+      "Above two copies" = "#457B9D"
+    )
+  ) +
+  
+  labs(
+    title = "Distribution of Copy Number Frequencies",
+    x = "Copy Number",
+    y = "Number of Observations (log scale)",
+    color = "Copy Number State",
+    caption = "Each observation represents one individual at one genomic region."
+  ) +
+  
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+#4.6. Deletion and Duplication Burden by Population:CNV burden was evaluated by calculating the number of genomic regions in each individual with fewer or more than two copies. These measurements were then compared across populations to explore differences in the distribution of copy number losses and gains
+
+#4.6.1. Calculate individual CNV burden
+# Count regions with fewer than two copies
+samples$deletions <- colSums(
+  cn_clean < 2,
+  na.rm = TRUE
+)
+
+# Count regions with more than two copies
+samples$duplications <- colSums(
+  cn_clean > 2,
+  na.rm = TRUE
+)
+
+# Calculate total number of altered regions
+samples$total_cnv <- samples$deletions +
+  samples$duplications
+
+# Summarize CNV burden
+summary(
+  samples[, c("deletions", "duplications", "total_cnv")]
+)
+# Calculate population-level summary statistics
+burden_summary <- samples %>%
+  group_by(superpopulation, population) %>%
+  summarise(
+    Individuals = n(),
+    Mean_deletions = mean(deletions),
+    SD_deletions = sd(deletions),
+    Mean_duplications = mean(duplications),
+    SD_duplications = sd(duplications),
+    Mean_total_CNV = mean(total_cnv),
+    .groups = "drop"
+  ) %>%
+  arrange(superpopulation, population)
+
+# Display summary table
+kable(
+  burden_summary,
+  digits = 2,
+  col.names = c(
+    "Superpopulation",
+    "Population",
+    "N",
+    "Mean Losses",
+    "SD Losses",
+    "Mean Gains",
+    "SD Gains",
+    "Mean Total"
+  ),
+  caption = "Average CNV burden per individual by population"
+)
+# Order populations by superpopulation
+population_order <- burden_summary$population
+
+# Plot deletion burden
+ggplot(
+  samples,
+  aes(
+    x = factor(population, levels = population_order),
+    y = deletions,
+    fill = superpopulation
+  )
+) +
+  
+  geom_boxplot(
+    alpha = 0.8,
+    width = 0.7,
+    outlier.size = 1.5
+  ) +
+  
+  scale_fill_manual(values = pop_colors) +
+  
+  labs(
+    title = "Deletion Burden by Population",
+    x = "Population",
+    y = "Number of Regions Below Two Copies",
+    fill = "Superpopulation",
+    caption = "Each box summarizes individual copy number losses within a population."
+  ) +
+  
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.x = element_blank()
+  )
+```
+
+```{r}
+#Population characteristics
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(knitr)
+library(maps)
+
+# Descriptive statistics
+summary(as.vector(cn_clean))
+
+# Calculate copy number frequencies
+cn_frequency <- as.data.frame(table(cn_clean))
+
+colnames(cn_frequency) <- c("Copy_Number", "Frequency")
+
+# Calculate percentages and classify copy number states
+cn_frequency <- cn_frequency %>%
+  mutate(
+    Copy_Number = as.numeric(as.character(Copy_Number)),
+    Percentage = 100 * Frequency / sum(Frequency),
+    Classification = case_when(
+      Copy_Number < 2 ~ "Loss",
+      Copy_Number == 2 ~ "Two copies",
+      Copy_Number > 2 ~ "Gain"
+    )
+  )
+
+# Display frequency table
+kable(
+  cn_frequency,
+  digits = 4,
+  caption = "Frequency of observed copy number states"
+)
+
+# Visualize copy number frequencies
+ggplot(cn_frequency,
+       aes(x = factor(Copy_Number),
+           y = Frequency,
+           fill = Classification)) +
+  geom_col(width = 0.8) +
+  scale_y_log10() +
+  scale_fill_manual(
+    values = c(
+      "Loss" = "#234A78",
+      "Two copies" = "#A6A6A6",
+      "Gain" = "#B23A48"
+    )
+  ) +
+  labs(
+    title = "Genome-Wide Copy Number Distribution",
+    x = "Copy Number",
+    y = "Frequency (log10 scale)",
+    fill = "Classification"
+  ) +
+  theme_classic() +
+  theme(legend.position = "bottom")
+
+# Verify that individuals are in the correct order
+stopifnot(identical(colnames(cn_clean), samples$sample_id))
+
+# Count regions with fewer than two copies per individual
+samples$deletions <- colSums(cn_clean < 2, na.rm = TRUE)
+
+# Count regions with more than two copies per individual
+samples$gains <- colSums(cn_clean > 2, na.rm = TRUE)
+
+# Examine newly created columns
+head(samples)
+
+# Calculate average losses and gains by population
+cnv_burden <- samples %>%
+  group_by(superpopulation, population) %>%
+  summarise(
+    Individuals = n(),
+    Mean_Losses = mean(deletions),
+    Mean_Gains = mean(gains),
+    .groups = "drop"
+  )
+
+# Display summary table
+kable(
+  cnv_burden,
+  digits = 2,
+  caption = "Average number of copy number losses and gains by population"
+)
+
+# Convert data to long format
+burden_long <- samples %>%
+  pivot_longer(
+    cols = c(deletions, gains),
+    names_to = "Type",
+    values_to = "Count"
+  )
+
+# Define superpopulation colors
+population_colors <- c(
+  "AFR" = "#B23A48",
+  "AMR" = "#E9A23B",
+  "ASN" = "#238B85",
+  "EUR" = "#234A78"
+)
+
+# Visualize losses and gains across populations
+ggplot(burden_long,
+       aes(x = population,
+           y = Count,
+           fill = superpopulation)) +
+  geom_boxplot(outlier.size = 1) +
+  facet_wrap(
+    ~ Type,
+    scales = "free_y",
+    ncol = 1,
+    labeller = as_labeller(c(
+      "deletions" = "Copy Number Losses (CN < 2)",
+      "gains" = "Copy Number Gains (CN > 2)"
+    ))
+  ) +
+  scale_fill_manual(values = population_colors) +
+  labs(
+    title = "Copy Number Losses and Gains Across Populations",
+    x = "Population",
+    y = "Number of Regions per Individual",
+    fill = "Superpopulation"
+  ) +
+  theme_classic() +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold")
+  )
+
+```
+
+# Research Question I — Population Structure
+
+**To what extent do genome-wide CNV profiles distinguish human populations?. In other words, do genome-wide CNV profiles differ among human populationn? .** Principal component analysis (PCA) was performed to investigate whether individuals exhibited clustering patterns associated with their population or superpopulation.
+
+```{r}
+######5.1. Data preparation for PCA
+# Load required packages
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(vegan)
+
+# Create a separate matrix for PCA,Confirm that the number of samples matches,# Remove regions with completely missing measurements
+cn_pca <- as.matrix(cn_clean)
+stopifnot(ncol(cn_pca) == nrow(samples))
+cn_pca <- cn_pca[rowSums(!is.na(cn_pca)) > 0, , drop = FALSE]
+
+# Calculate the mean copy number for each region,identify missing measurements,Replace missing values with region-specific means
+region_means <- rowMeans(cn_pca, na.rm = TRUE)
+missing_index <- which(is.na(cn_pca), arr.ind = TRUE)
+cn_pca[missing_index] <- region_means[missing_index[, 1]]
+
+# Transpose matrix so individuals are rows
+pca_matrix <- t(cn_pca)
+# Verify dimensions
+dim(pca_matrix)
+# Confirm no missing values remain
+sum(is.na(pca_matrix))
+
+
+###############
+#5.2. Principal Component Analysis:was performed to reduce the dimensionality of genome-wide CNV data and identify the major sources of genetic variation among individuals. Copy number measurements were centered without scaling to preserve differences in variability across genomic regions
+
+# Perform principal component analysis
+pca_results <- prcomp(
+  pca_matrix,
+  center = TRUE,
+  scale. = FALSE,
+  rank. = 10
+)
+
+# Calculate percentage of variance explained
+variance_explained <- ( pca_results$sdev^2 / sum(pca_results$sdev^2)) * 100
+
+# Create a summary of the first 10 principal components
+pca_variance <- data.frame(  PC = paste0("PC", 1:10),  Variance = variance_explained[1:10], Cumulative = cumsum(variance_explained[1:10]))
+
+# Display variance summary
+kable( pca_variance, digits = 2, col.names = c(  "Principal Component",  "Variance Explained (%)", "Cumulative Variance (%)" ),
+      caption = "Variance explained by the first 10 principal components"
+)
+
+# Combine PCA scores with sample information
+pca_data <- cbind(samples, as.data.frame(pca_results$x[, 1:3]))
+# Preview PCA scores
+head(pca_data)
+
+#####5.3. Scree Plot: A scree plot was generated to evaluate the proportion of total CNV variation explained by each of the first ten principal components
+
+# Create scree plot
+ggplot(
+  pca_variance,
+  aes(
+    x = factor(PC, levels = PC),
+    y = Variance,
+    group = 1
+  )
+) +
+  
+  geom_col(
+    fill = "#457B9D",
+    width = 0.7
+  ) +
+  
+  geom_line(
+    color = "#E76F51",
+    linewidth = 0.8
+  ) +
+  
+  geom_point(
+    color = "#E76F51",
+    size = 2.5
+  ) +
+  
+  geom_text(
+    aes(label = paste0(round(Variance, 2), "%")),
+    vjust = -0.8,
+    size = 3.5
+  ) +
+  
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  
+  labs(
+    title = "Variance Explained by Principal Components",
+    subtitle = "Contribution of the first 10 principal components",
+    x = "Principal Component",
+    y = "Variance Explained (%)"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+
+#####5.4. PCA by Superpopulation: Individuals were grouped by superpopulation to investigate whether genome-wide CNV profiles reflect broad patterns of geographic ancestry
+# Define colors for each superpopulation
+population_colors <- c(
+  "AFR" = "#E76F51",
+  "AMR" = "#E9C46A",
+  "EAS" = "#2A9D8F",
+  "EUR" = "#457B9D"
+)
+
+# Check superpopulation labels
+unique(pca_data$superpopulation)
+
+# Plot PCA by superpopulation
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = superpopulation
+  )
+) +
+  
+  geom_point(
+    size = 2,
+    alpha = 0.75
+  ) +
+  
+  scale_color_manual(values = population_colors) +
+  
+  labs(
+    title = "Population Structure Based on CNV Profiles",
+    subtitle = "Individuals grouped by superpopulation",
+    
+    x = sprintf(
+      "PC1 (%.2f%%)",
+      variance_explained[1]
+    ),
+    
+    y = sprintf(
+      "PC2 (%.2f%%)",
+      variance_explained[2]
+    ),
+    
+    color = "Superpopulation",
+    caption = "Each point represents one individual."
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+####5.5. PCA by Population Individuals were grouped by their respective populations to examine finer-scale patterns of genetic differentiation across the 14 sampled populations.
+# Separate populations by superpopulation
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = population
+  )
+) +
+  
+  geom_point(
+    size = 1.8,
+    alpha = 0.8
+  ) +
+  
+  facet_wrap(
+    ~ superpopulation,
+    ncol = 2
+  ) +
+  
+  scale_color_viridis_d(option = "turbo") +
+  
+  labs(
+    title = "CNV Variation Within Superpopulations",
+    
+    x = sprintf(
+      "PC1 (%.2f%%)",
+      variance_explained[1]
+    ),
+    
+    y = sprintf(
+      "PC2 (%.2f%%)",
+      variance_explained[2]
+    ),
+    
+    color = "Population"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.text = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+
+####5.5.1:# Separate populations by superpopulation: populations  separated into panels according to their superpopulation->  finer-scale clustering 
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = population
+  )
+) +
+  
+  geom_point(
+    size = 1.8,
+    alpha = 0.8
+  ) +
+  
+  facet_wrap(
+    ~ superpopulation,
+    ncol = 2
+  ) +
+  
+  scale_color_viridis_d(option = "turbo") +
+  
+  labs(
+    title = "CNV Variation Within Superpopulations",
+    
+    x = sprintf(
+      "PC1 (%.2f%%)",
+      variance_explained[1]
+    ),
+    
+    y = sprintf(
+      "PC2 (%.2f%%)",
+      variance_explained[2]
+    ),
+    
+    color = "Population"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.text = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+###5.6. Hierarchical Clustering: Hierarchical clustering was performed to evaluate similarities among populations based on their average genome-wide CNV profiles. Euclidean distances and average linkage were used to construct a dendrogram representing relationships among populations.
+
+# Define population groups
+pop <- factor(samples$population)
+
+# Calculate the sum of copy numbers for each population
+population_sums <- rowsum(
+  pca_matrix,
+  group = pop
+)
+
+# Calculate the number of individuals per population
+population_sizes <- table(pop)
+
+# Calculate mean CNV profiles for each population
+population_means <- population_sums /
+  as.numeric(population_sizes[rownames(population_sums)])
+
+# Calculate Euclidean distances between populations
+population_distance <- dist(
+  population_means,
+  method = "euclidean"
+)
+
+# Perform hierarchical clustering
+population_clusters <- hclust(
+  population_distance,
+  method = "average"
+)
+
+# Generate dendrogram
+plot(
+  population_clusters,
+  main = "Hierarchical Clustering of Human Populations",
+  xlab = "Population",
+  ylab = "Euclidean Distance",
+  sub = "",
+  hang = -1,
+  cex = 0.9
+)
+
+#####5.7. PERMANOVA--> Permutational Multivariate Analysis of Variance (PERMANOVA) was performed to determine whether genome-wide CNV profiles differed significantly among populations and superpopulations.
+# Set seed for reproducibility
+set.seed(123)
+
+# Define number of permutations
+n_perm <- 999
+
+# Calculate Euclidean distances between individuals
+genetic_distance <- dist(
+  pca_matrix,
+  method = "euclidean"
+)
+
+# Perform PERMANOVA by population
+permanova_pop <- adonis2(
+  genetic_distance ~ population,
+  data = samples,
+  permutations = n_perm
+)
+
+# Perform PERMANOVA by superpopulation
+permanova_super <- adonis2(
+  genetic_distance ~ superpopulation,
+  data = samples,
+  permutations = n_perm
+)
+
+# Display statistical results
+print(permanova_pop)
+print(permanova_super)
+# Create a summary table
+permanova_summary <- data.frame(
+  
+  Group = c(
+    "Population",
+    "Superpopulation"
+  ),
+  
+  Degrees_of_Freedom = c(
+    permanova_pop$Df[1],
+    permanova_super$Df[1]
+  ),
+  
+  F_statistic = c(
+    permanova_pop$F[1],
+    permanova_super$F[1]
+  ),
+  
+  R_squared = c(
+    permanova_pop$R2[1],
+    permanova_super$R2[1]
+  ),
+  
+  Variation_Explained = c(
+    permanova_pop$R2[1] * 100,
+    permanova_super$R2[1] * 100
+  ),
+  
+  P_value = c(
+    permanova_pop$'Pr(>F)'[1],
+    permanova_super$'Pr(>F)'[1]
+  )
+)
+
+# Display results
+kable(
+  permanova_summary,
+  digits = 4,
+  col.names = c(
+    "Grouping Variable",
+    "df",
+    "Pseudo-F",
+    "R²",
+    "Variation Explained (%)",
+    "P-value"
+  ),
+  caption = "PERMANOVA results for genome-wide CNV profiles"
+)
+
+# Create a separate matrix for PCA
+cn_pca <- cn_clean
+
+# Replace missing measurements with region-specific means
+if (anyNA(cn_pca)) {
+  
+  region_means <- rowMeans(
+    cn_pca,
+    na.rm = TRUE
+  )
+  
+  missing_index <- which(
+    is.na(cn_pca),
+    arr.ind = TRUE
+  )
+  
+  cn_pca[missing_index] <-
+    region_means[missing_index[, 1]]
+}
+
+# Transpose matrix so individuals are rows
+pca_matrix <- t(cn_pca)
+
+# Verify dimensions
+dim(pca_matrix)
+
+# Confirm no missing values remain
+sum(is.na(pca_matrix))
+# Perform PCA
+pca_results <- prcomp(
+  pca_matrix,
+  center = TRUE,
+  scale. = FALSE,
+  rank. = 10
+)
+
+# Calculate percentage of variance explained
+variance_explained <- (
+  pca_results$sdev^2 /
+    sum(pca_results$sdev^2)
+) * 100
+
+# Create variance summary
+pca_variance <- data.frame(
+  PC = paste0("PC", 1:10),
+  Variance = variance_explained[1:10],
+  Cumulative = cumsum(variance_explained[1:10])
+)
+
+kable(
+  pca_variance,
+  digits = 2,
+  caption = "Variance explained by the first 10 components"
+)
+
+# Combine PCA scores with sample information
+pca_data <- cbind(
+  samples,
+  as.data.frame(pca_results$x[, 1:3])
+)
+ggplot(
+  pca_variance,
+  aes(
+    x = factor(PC, levels = PC),
+    y = Variance,
+    group = 1
+  )
+) +
+  geom_col(
+    fill = "#234A78",
+    width = 0.7
+  ) +
+  geom_line(
+    color = "#B23A48",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    color = "#B23A48",
+    size = 2
+  ) +
+  labs(
+    title = "Variance Explained by Principal Components",
+    x = "Principal Component",
+    y = "Variance Explained (%)"
+  )
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = population
+  )
+) +
+  geom_point(
+    size = 2,
+    alpha = 0.75
+  ) +
+  scale_color_viridis_d() +
+  labs(
+    title = "CNV-Based Population Structure Across 14 Populations",
+    
+    x = sprintf(
+      "PC1 (%.2f%%)",
+      variance_explained[1]
+    ),
+    
+    y = sprintf(
+      "PC2 (%.2f%%)",
+      variance_explained[2]
+    ),
+    
+    color = "Population"
+  )
+
+
+
+
+#####5.8. Homogeneity of Multivariate Dispersion (PERMDISP) PERMANOVA may be influenced by differences in variability within groups. Therefore, PERMDISP was performed to determine whether populations and superpopulations exhibited similar levels of within-group CNV variation
+# Set seed for reproducibility
+set.seed(123)
+
+# Calculate dispersion by population
+dispersion_pop <- betadisper(
+  genetic_distance,
+  group = factor(samples$population)
+)
+
+# Calculate dispersion by superpopulation
+dispersion_super <- betadisper(
+  genetic_distance,
+  group = factor(samples$superpopulation)
+)
+
+# Perform permutation tests
+permdisp_pop <- permutest(
+  dispersion_pop,
+  permutations = n_perm
+)
+
+permdisp_super <- permutest(
+  dispersion_super,
+  permutations = n_perm
+)
+
+# Display results
+print(permdisp_pop)
+print(permdisp_super)
+
+# Combine dispersion measurements with sample information
+dispersion_data <- data.frame(
+  Population = samples$population,
+  Superpopulation = samples$superpopulation,
+  Distance = dispersion_pop$distances
+)
+
+# Plot within-population dispersion
+ggplot(
+  dispersion_data,
+  aes(
+    x = Population,
+    y = Distance,
+    fill = Superpopulation
+  )
+) +
+  
+  geom_boxplot(
+    alpha = 0.8,
+    outlier.size = 1.5
+  ) +
+  
+  scale_fill_manual(values = population_colors) +
+  
+  labs(
+    title = "Within-Population Variation in CNV Profiles",
+    subtitle = "Distance of each individual from its population spatial median",
+    x = "Population",
+    y = "Distance to Population Median",
+    fill = "Superpopulation"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.major.x = element_blank()
+  )
+
+# Create PERMDISP summary table
+permdisp_summary <- data.frame(
+  
+  Group = c(
+    "Population",
+    "Superpopulation"
+  ),
+  
+  F_statistic = c(
+    permdisp_pop$tab[1, "F"],
+    permdisp_super$tab[1, "F"]
+  ),
+  
+  P_value = c(
+    permdisp_pop$tab[1, "Pr(>F)"],
+    permdisp_super$tab[1, "Pr(>F)"]
+  )
+)
+
+# Display results
+kable(
+  permdisp_summary,
+  digits = 4,
+  col.names = c(
+    "Grouping Variable",
+    "F-statistic",
+    "P-value"
+  ),
+  caption = "Homogeneity of multivariate dispersion"
+)
+
+# Combine statistical results
+population_structure_results <- data.frame(
+  
+  Group = permanova_summary$Group,
+  
+  R_squared = permanova_summary$R_squared,
+  
+  Variation_Explained = permanova_summary$Variation_Explained,
+  
+  PERMANOVA_p = permanova_summary$P_value,
+  
+  PERMDISP_p = permdisp_summary$P_value
+)
+
+# Display final summary
+kable(
+  population_structure_results,
+  digits = 4,
+  col.names = c(
+    "Group",
+    "R²",
+    "Variation Explained (%)",
+    "PERMANOVA p-value",
+    "PERMDISP p-value"
+  ),
+  caption = "Summary of population structure analyses"
+)
+```
+
+## Principal component analysis (PCA) was performed to investigate whether genome-wide CNV profiles captured patterns of human population structure across 849 individuals and 8,659 genomic regions. The first two principal components explained **15.81% of the total CNV variation**, with PC1 accounting for 9.90% and PC2 accounting for 5.91%.
+
+Each point represents an individual, with closer points indicating greater similarity in CNV profiles along these components. African populations showed distinct separation along PC2, while East Asian populations also exhibited noticeable clustering. European and Admixed American populations showed greater overlap.
+
+Hierarchical clustering using Euclidean distances between average population CNV profiles supported these observations. African populations (ASW, LWK, and YRI) clustered together, as did East Asian populations (CHB, CHS, and JPT).
+
+PERMANOVA was performed using the complete CNV profiles and 999 permutations to determine whether differences among populations and superpopulations were statistically significant.
+
+The F-statistics indicated greater average variation between groups than within groups. Population membership explained **12.23% of total CNV variation**, while superpopulation membership explained **10.15%**. Both associations were statistically significant (p = 0.001). However, 87.77% of CNV variation occurred within populations, demonstrating substantial genetic variability among individuals belonging to the same population.
+
+These results support the **rejection of the null hypothesis (H₀)** and indicate that genome-wide CNV profiles differ significantly among human populations. Since PERMANOVA can also be influenced by differences in within-group variability, genetic dispersion was further evaluated in Research Question 2.
+
+```{r}
+# Create a separate matrix for PCA
+cn_pca <- cn_clean
+
+# Replace missing measurements with region-specific means
+if (anyNA(cn_pca)) {
+  
+  region_means <- rowMeans(
+    cn_pca,
+    na.rm = TRUE
+  )
+  
+  missing_index <- which(
+    is.na(cn_pca),
+    arr.ind = TRUE
+  )
+  
+  cn_pca[missing_index] <-
+    region_means[missing_index[, 1]]
+}
+
+# Transpose matrix so individuals are rows
+pca_matrix <- t(cn_pca)
+
+# Verify dimensions
+dim(pca_matrix)
+
+# Confirm no missing values remain
+sum(is.na(pca_matrix))
+# Perform PCA
+pca_results <- prcomp(
+  pca_matrix,
+  center = TRUE,
+  scale. = FALSE,
+  rank. = 10
+)
+
+# Calculate percentage of variance explained
+variance_explained <- (
+  pca_results$sdev^2 /
+    sum(pca_results$sdev^2)
+) * 100
+
+# Create variance summary
+pca_variance <- data.frame(
+  PC = paste0("PC", 1:10),
+  Variance = variance_explained[1:10],
+  Cumulative = cumsum(variance_explained[1:10])
+)
+
+kable(
+  pca_variance,
+  digits = 2,
+  caption = "Variance explained by the first 10 components"
+)
+
+# Combine PCA scores with sample information
+pca_data <- cbind(
+  samples,
+  as.data.frame(pca_results$x[, 1:3])
+)
+ggplot(
+  pca_variance,
+  aes(
+    x = factor(PC, levels = PC),
+    y = Variance,
+    group = 1
+  )
+) +
+  geom_col(
+    fill = "#234A78",
+    width = 0.7
+  ) +
+  geom_line(
+    color = "#B23A48",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    color = "#B23A48",
+    size = 2
+  ) +
+  labs(
+    title = "Variance Explained by Principal Components",
+    x = "Principal Component",
+    y = "Variance Explained (%)"
+  )
+ggplot(
+  pca_data,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = population
+  )
+) +
+  geom_point(
+    size = 2,
+    alpha = 0.75
+  ) +
+  scale_color_viridis_d() +
+  labs(
+    title = "CNV-Based Population Structure Across 14 Populations",
+    
+    x = sprintf(
+      "PC1 (%.2f%%)",
+      variance_explained[1]
+    ),
+    
+    y = sprintf(
+      "PC2 (%.2f%%)",
+      variance_explained[2]
+    ),
+    
+    color = "Population"
+  )
+ #5.6. Hierarchical clustering Hierarchical clustering was performed using the average copy number profile of each population to evaluate similarities among populations
+library(vegan)
+
+# Set seed for reproducibility
+set.seed(123)
+
+# Calculate genetic distances between individuals
+genetic_distance <- dist(
+  t(cn_clean),
+  method = "euclidean"
+)
+
+# PERMANOVA by population
+permanova_pop <- adonis2(
+  genetic_distance ~ population,
+  data = samples,
+  permutations = 999
+)
+
+# PERMANOVA by superpopulation
+permanova_super <- adonis2(
+  genetic_distance ~ superpopulation,
+  data = samples,
+  permutations = 999
+)
+
+# Display statistical results
+print(permanova_pop)
+print(permanova_super)
+```
+
+# Research Question II — Within-Population Genetic Diversity
+
+**Does within-population CNV diversity differ among human populations?**
+
+To determine whether genetic diversity differed across populations, multivariate dispersion was evaluated by calculating the Euclidean distance between each individual's CNV profile and their population centroid. The centroid represents the average CNV profile of a population, with greater distances indicating higher within-population genetic variability.
+
+The results showed that Luhya (LWK), African American (ASW), and Yoruba (YRI) individuals exhibited the greatest distances to their respective population centroids, indicating higher within-population CNV diversity. Several European and East Asian populations exhibited smaller distances, suggesting greater similarity among individuals within these groups.
+
+Pairwise comparisons were subsequently performed to identify which populations differed significantly in their levels of CNV diversity. These comparisons allowed differences in genetic dispersion to be evaluated between individual population pairs while accounting for multiple testing.Overall, the results are that  CNV diversity varies across human populations, with the three sampled African populations exhibiting the greatest within-population variability. These findings are consistent with broader patterns of human genetic diversity and demographic history.
+
+```{r}
+#Calculate genetic distances
+# Calculate Euclidean distance between individuals
+genetic_distance <- dist(
+  t(cn_clean),
+  method = "euclidean"
+)
+
+# Examine the first five individuals
+as.matrix(genetic_distance)[1:5, 1:5]
+
+#6.2. Calculate distance to population centroid
+# Calculate multivariate dispersion
+dispersion <- betadisper(
+  genetic_distance,
+  group = samples$population,
+  type = "centroid",
+  bias.adjust = TRUE
+)
+
+# Add distances to sample metadata
+samples$distance_to_centroid <-
+  dispersion$distances
+
+# Summarize genetic diversity by population
+diversity_summary <- samples %>%
+  group_by(superpopulation, population) %>%
+  summarise(
+    Sample_Size = n(),
+    Mean_Distance = mean(distance_to_centroid),
+    Median_Distance = median(distance_to_centroid),
+    SD = sd(distance_to_centroid),
+    .groups = "drop"
+  )
+
+kable(
+  diversity_summary,
+  digits = 3,
+  caption = "Within-population CNV diversity"
+)
+##6.3. Visualize genetic diversity
+ggplot(
+  samples,
+  aes(
+    x = population,
+    y = distance_to_centroid,
+    fill = superpopulation
+  )
+) +
+  geom_boxplot(
+    alpha = 0.8,
+    outlier.size = 1
+  ) +
+  scale_fill_manual(values = population_colors) +
+  labs(
+    title = "Within-Population Genetic Diversity",
+    subtitle = "Dispersion of individual CNV profiles",
+    x = "Population",
+    y = "Distance to Population Centroid",
+    fill = "Superpopulation"
+  ) +
+  theme(legend.position = "bottom")
+
+#6.4. Bootstrap confidence intervals: A bootstrap approach was used to estimate the uncertainty associated with the mean distance to the centroid for each population.
+# Define bootstrap function
+bootstrap_ci <- function(x, B = 2000) {
+  
+  bootstrap_means <- replicate(
+    B,
+    mean(sample(x, replace = TRUE))
+  )
+  
+  quantile(
+    bootstrap_means,
+    probs = c(0.025, 0.975)
+  )
+}
+
+# Calculate mean genetic distance and confidence intervals
+diversity_ci <- samples %>%
+  group_by(population, superpopulation) %>%
+  summarise(
+    Mean_Distance = mean(distance_to_centroid, na.rm = TRUE),
+    Lower_CI = bootstrap_ci(distance_to_centroid)[1],
+    Upper_CI = bootstrap_ci(distance_to_centroid)[2],
+    .groups = "drop"
+  )
+
+# Display results
+kable(
+  diversity_ci,
+  digits = 3,
+  caption = "Mean genetic dispersion with 95% confidence intervals"
+)
+
+kable(
+  diversity_ci,
+  digits = 3,
+  caption = "Mean genetic dispersion with 95% confidence intervals"
+)
+# Plot mean diversity and confidence intervals
+ggplot(
+  diversity_ci,
+  aes(
+    x = population,
+    y = Mean_Distance,
+    color = superpopulation
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = Lower_CI,
+      ymax = Upper_CI
+    ),
+    width = 0.2,
+    linewidth = 0.8
+  ) +
+  scale_color_manual(values = population_colors) +
+  labs(
+    title = "Mean CNV Diversity Across Populations",
+    subtitle = "95% bootstrap confidence intervals",
+    x = "Population",
+    y = "Mean Distance to Centroid",
+    color = "Superpopulation"
+  ) +
+  theme(legend.position = "bottom")
+
+##6.5. PERMDISP A permutation test for homogeneity of multivariate dispersion was conducted to determine whether within-population variability differed significantly among groups.
+# PERMDISP by population
+permdisp_pop <- permutest(
+  dispersion,
+  permutations = n_perm,
+  pairwise = TRUE
+)
+
+print(permdisp_pop$tab)
+
+# Calculate dispersion by superpopulation
+dispersion_super <- betadisper(
+  genetic_distance,
+  group = samples$superpopulation,
+  type = "centroid",
+  bias.adjust = TRUE
+)
+
+# PERMDISP by superpopulation
+permdisp_super <- permutest(
+  dispersion_super,
+  permutations = n_perm
+)
+
+print(permdisp_super$tab)
+
+##6.6. Pairwise population comparisonsPairwise permutation tests were performed to identify population pairs exhibiting significant differences in genetic dispersion. The Benjamini–Hochberg method was applied to control the false discovery rate
+# Extract pairwise permutation p-values
+pairwise_p <- permdisp_pop$pairwise$permuted
+
+# Organize pairwise comparisons
+pairwise_results <- data.frame(
+  Comparison = names(pairwise_p),
+  P_Value = as.numeric(pairwise_p)
+)
+
+# Adjust for multiple comparisons
+pairwise_results <- pairwise_results %>%
+  mutate(
+    Adjusted_P = p.adjust(
+      P_Value,
+      method = "BH"
+    ),
+   Significant = Adjusted_P < 0.05  ) %>%
+  arrange(Adjusted_P)
+
+# Number of significant comparisons
+table(pairwise_results$Significant)
+
+# first 15 comparisons
+kable(
+  head(pairwise_results, 15),
+  digits = 4,
+  caption = "Pairwise comparisons of genetic dispersion"
+)
+
+#6.7. Sensitivity analysisSensitivity analyses were performed to determine whether the results were influenced by potential outliers or the small sample size of the Iberian population (IBS).
+# Function to repeat statistical analyses
+run_sensitivity <- function(index) {
+  
+  subset_samples <- droplevels(
+    samples[index, ]
+  )
+  
+  subset_distance <- as.dist(
+    as.matrix(genetic_distance)[index, index]
+  )
+  
+  # Repeat PERMANOVA
+  permanova_result <- adonis2(
+    subset_distance ~ population,
+    data = subset_samples,
+    permutations = n_perm
+  )
+  
+  # Repeat PERMDISP
+  dispersion_result <- betadisper(
+    subset_distance,
+    subset_samples$population,
+    type = "centroid",
+    bias.adjust = TRUE
+  )
+  
+  dispersion_test <- permutest(
+    dispersion_result,
+    permutations = n_perm
+  )
+  
+  data.frame(
+    N = nrow(subset_samples),
+    R2 = permanova_result$R2[1],
+    
+    PERMANOVA_P =
+      permanova_result[1, "Pr(>F)"],
+    
+    PERMDISP_F =
+      dispersion_test$tab[1, "F"],
+    
+    PERMDISP_P =
+      dispersion_test$tab[1, "Pr(>F)"]
+  )
+}
+
+# Exclude potential outliers
+no_outliers <- run_sensitivity(
+  which(!samples$outlier)
+)
+
+# Exclude IBS population
+no_IBS <- run_sensitivity(
+  which(samples$population != "IBS")
+)
+
+# Create balanced sample excluding IBS
+population_groups <- split(
+  which(samples$population != "IBS"),
+  
+  droplevels(
+    samples$population[
+      samples$population != "IBS"
+    ]
+  )
+)
+
+minimum_size <- min(lengths(population_groups))
+
+balanced_index <- unlist(
+  lapply(
+    population_groups,
+    sample,
+    size = minimum_size
+  ),
+  use.names = FALSE
+)
+
+balanced_results <- run_sensitivity(
+  balanced_index
+)
+
+# Original analysis
+original_results <- data.frame(
+  N = nrow(samples),
+  R2 = permanova_pop$R2[1],
+  PERMANOVA_P = permanova_pop[1, "Pr(>F)"],
+  PERMDISP_F = permdisp_pop$tab[1, "F"],
+  PERMDISP_P = permdisp_pop$tab[1, "Pr(>F)"]
+)
+
+# Combine results
+sensitivity_results <- bind_rows(
+  "Original analysis" = original_results,
+  "Excluding outliers" = no_outliers,
+  "Excluding IBS" = no_IBS,
+  "Balanced sample" = balanced_results,
+  .id = "Analysis"
+)
+
+kable(
+  sensitivity_results,
+  digits = 4,
+  caption = "Sensitivity analysis of population structure and diversity"
+)
+```
+
+# QIII — Genomic Regions Associated With Population Differentiation
+
+**Which genomic regions exhibit significant differences in copy number distributions among human populations?**
+
+## 7. Results III – Differences in Copy Number Across Genomic Regions
+
+A Kruskal–Wallis test was performed for each genomic region to determine whether copy number distributions differed among the 14 populations. This test was selected because copy number values are discrete and often do not follow a normal distribution. Benjamini–Hochberg and Bonferroni corrections were applied to account for multiple testing.
+
+After correcting for multiple comparisons, 24.84% of the analyzed genomic regions showed significant differences in copy number distributions across populations (adjusted p \< 0.05). The remaining 75.16% did not show statistically significant differences.The genomic regions with the lowest adjusted p-values were further examined to compare copy number patterns across populations. These differences may help explain some of the population clustering observed in the PCA.
+
+## 7.1. Region-specific Kruskal–Wallis tests
+
+```{r}
+####7.1. Kruskal–Wallis Test for Each Genomic RegionThe Kruskal–Wallis test was performed independently for each CNV region to determine whether copy number distributions differed significantly among populations
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(tibble)
+library(knitr)
+
+# Set significance threshold
+alpha <- 0.05
+
+# Check that matrix dimensions match the metadata
+stopifnot(
+  nrow(cn_clean) == nrow(regions),
+  ncol(cn_clean) == nrow(samples)
+)
+
+# Align sample and region metadata with the copy number matrix
+stopifnot(
+  !is.null(rownames(cn_clean)),
+  !is.null(colnames(cn_clean)),
+  !anyDuplicated(regions$cnv_id),
+  !anyDuplicated(samples$sample_id),
+  !anyDuplicated(rownames(cn_clean)),
+  !anyDuplicated(colnames(cn_clean)),
+  all(rownames(cn_clean) %in% regions$cnv_id),
+  all(colnames(cn_clean) %in% samples$sample_id)
+)
+
+regions <- regions[match(rownames(cn_clean), regions$cnv_id), ]
+samples <- samples[match(colnames(cn_clean), samples$sample_id), ]
+
+# Perform Kruskal-Wallis test for each genomic region
+region_pvalues <- apply(cn_clean, 1, function(x) {
+  
+  # Keep observed copy number measurements
+  valid <- !is.na(x) & !is.na(samples$population)
+  
+  # Skip regions without sufficient variation
+  if (length(unique(x[valid])) < 2 ||
+      length(unique(samples$population[valid])) < 2) {
+    return(NA_real_)
+  }
+  
+  kruskal.test(
+    x[valid],
+    samples$population[valid]
+  )$p.value
+  
+})
+
+# Combine p-values with region metadata
+region_results <- regions
+
+region_results$P_Value <- region_pvalues
+
+# Examine initial results
+head(region_results)
+
+###################2. Multiple-Testing CorrectionBecause thousands of genomic regions were tested simultaneously, the Benjamini–Hochberg procedure was applied to control the false discovery rate. Bonferroni correction was also included as a more conservative comparison.
+# Adjust p-values for multiple testing
+region_results <- region_results %>%
+  mutate(
+    BH_Adjusted = p.adjust(P_Value, method = "BH"),
+    Bonferroni = p.adjust(P_Value, method = "bonferroni"),
+    Significant = BH_Adjusted < alpha
+  )
+
+# Compare correction methods
+correction_summary <- data.frame(
+  
+  Method = c(
+    "Unadjusted",
+    "Benjamini-Hochberg",
+    "Bonferroni"
+  ),
+  
+  Significant_Regions = c(
+    sum(region_results$P_Value < alpha, na.rm = TRUE),
+    sum(region_results$BH_Adjusted < alpha, na.rm = TRUE),
+    sum(region_results$Bonferroni < alpha, na.rm = TRUE)
+  )
+)
+
+# Display results
+kable(
+  correction_summary,
+  caption = "Comparison of multiple-testing corrections"
+)
+
+
+###7.3. Identify Significant Genomic RegionsCNV regions with a Benjamini–Hochberg adjusted p-value below 0.05 were considered statistically significant. Significant regions were ranked according to their adjusted p-values
+
+# Identify statistically significant regions
+significant_regions <- region_results %>%
+  filter(BH_Adjusted < alpha) %>%
+  arrange(BH_Adjusted, P_Value)
+
+# Calculate the total number of regions
+total_regions <- nrow(region_results)
+
+# Calculate the number of significant regions
+number_significant <- nrow(significant_regions)
+
+# Calculate the percentage of significant regions
+percent_significant <- round(
+  number_significant / total_regions * 100,
+  2
+)
+
+# Create summary table
+significance_summary <- data.frame(
+  
+  Measurement = c(
+    "Total CNV regions",
+    "Significant CNV regions",
+    "Percentage of significant regions (%)"
+  ),
+  
+  Value = c(
+    total_regions,
+    number_significant,
+    percent_significant
+  )
+)
+
+# Display summary table
+kable(
+  significance_summary,
+  caption = "Summary of significantly differentiated CNV regions"
+)
+
+##7.4. Manhattan Plot-A Manhattan plot was generated to visualize the genomic distribution of CNV regions exhibiting significant differences in copy number among populations. Each point represents an individual CNV region, and the dashed red line represents the adjusted significance threshold of 0.05.
+
+# Convert chromosome and genomic positions to numeric values
+region_results <- region_results %>%
+  mutate(
+    chromosome = as.numeric(as.character(chromosome)),
+    start = as.numeric(as.character(start)),
+    end = as.numeric(as.character(end))
+  )
+
+# Calculate observed chromosome boundaries
+chromosome_positions <- region_results %>%
+  group_by(chromosome) %>%
+  summarise(
+    Chromosome_Length = max(end, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(chromosome) %>%
+  mutate(
+    Offset = dplyr::lag(
+      cumsum(as.numeric(Chromosome_Length)),
+      default = 0
+    ),
+    Center = Offset + Chromosome_Length / 2
+  )
+
+# Calculate cumulative genomic positions
+manhattan_data <- region_results %>%
+  left_join(
+    chromosome_positions,
+    by = "chromosome"
+  ) %>%
+  mutate(
+    Position = as.numeric(start) + Offset,
+    Log_P = -log10(pmax(BH_Adjusted, 1e-300))
+  )
+
+# Check for missing genomic positions
+sum(is.na(manhattan_data$Position))
+
+# Generate Manhattan plot
+ggplot(
+  manhattan_data,
+  aes(
+    x = Position,
+    y = Log_P,
+    color = factor(chromosome %% 2)
+  )
+) +
+  
+  geom_point(
+    size = 1,
+    alpha = 0.7,
+    na.rm = TRUE
+  ) +
+  
+  geom_hline(
+    yintercept = -log10(alpha),
+    color = "#B23A48",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  
+  scale_color_manual(
+    values = c("#172F52", "#7898BC")
+  ) +
+  
+  scale_x_continuous(
+    breaks = chromosome_positions$Center,
+    labels = chromosome_positions$chromosome
+  ) +
+  
+  labs(
+    title = "Population Differentiation Across CNV Regions",
+    subtitle = "Kruskal-Wallis tests with Benjamini-Hochberg correction",
+    x = "Chromosome",
+    y = expression(-log[10]("Adjusted p-value")),
+    caption = "The dashed red line represents the adjusted significance threshold (p = 0.05)."
+  ) +
+  
+  theme_minimal(base_size = 13) +
+  
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 9),
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.caption = element_text(
+      color = "grey40",
+      size = 10
+    )
+  )
+
+### result:Following Benjamini–Hochberg correction, 2,151 of the 8,659 genomic regions exhibited significant differences in copy number distributions among populations. This represents approximately 24.84% of the genomic regions analyzed.These findings indicate that population-associated differences occur across multiple genomic regions. Further biological annotation and independent validation would be necessary to determine their functional significance. Regions with sparse copy number observations should be interpreted cautiously.
+```
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+
+# 10 most significant CNV regions
+
+top_regions <- significant_regions %>%
+  arrange(BH_Adjusted, P_Value) %>%
+  dplyr::select(cnv_id, chromosome, start, end, P_Value, BH_Adjusted) %>%
+  slice_head(n = 10)
+
+#  10 regions
+top_regions %>%
+  mutate(across(c(P_Value, BH_Adjusted),
+                ~ format(.x, scientific = TRUE, digits = 3))) %>%
+  kable(
+    col.names = c("CNV ID", "Chromosome", "Start", "End",
+                  "P-value", "BH-adjusted P-value"),
+    caption = "Top 10 population-associated CNV regions"
+  )
+
+#top significant genomic regions- Select the three most significant regions
+top_ids <- as.character(head(top_regions$cnv_id, 3))
+
+# CNV  and add population information
+top_region_data <- as.data.frame(t(cn_clean[top_ids, , drop = FALSE])) %>%
+  tibble::rownames_to_column("sample_id") %>%
+  pivot_longer(-sample_id,
+               names_to = "CNV_Region",
+               values_to = "Copy_Number") %>%
+  left_join(samples %>% 
+              dplyr::select(sample_id, population, superpopulation),
+            by = "sample_id") %>%
+  filter(!is.na(Copy_Number)) %>%
+  mutate(CNV_Region = factor(CNV_Region, levels = top_ids))
+
+head(top_region_data)
+
+#CNV frequencies by population
+
+copy_number_frequency <- top_region_data %>%
+  count(CNV_Region, population, Copy_Number, name = "Individuals") %>%
+  group_by(CNV_Region, population) %>%
+  mutate(Percentage = round(Individuals / sum(Individuals) * 100, 2)) %>%
+  ungroup()
+
+head(copy_number_frequency)
+
+
+# 3copy number distribution plots
+
+plot_cnv <- function(region, chromosome, caption) {
+  
+  copy_number_frequency %>%
+    filter(CNV_Region == region) %>%
+    ggplot(aes(x = population, y = Individuals,
+               fill = factor(Copy_Number))) +
+    geom_col(position = position_fill(reverse = TRUE), width = 0.85) +
+    scale_fill_viridis_d() +
+    scale_y_continuous(
+      labels = scales::percent,
+      breaks = seq(0, 1, 0.2),
+      expand = c(0, 0)
+    ) +
+    labs(
+      title = paste("Copy Number Distribution on Chromosome", chromosome),
+      subtitle = region,
+      x = "Population",
+      y = "Percentage of Individuals",
+      fill = "Copies",
+      caption = caption
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 16),
+      plot.subtitle = element_text(size = 11, color = "grey40"),
+      axis.text.x = element_text(size = 10),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      legend.position = "right",
+      plot.caption = element_text(color = "grey40", size = 10, hjust = 0)
+    )
+}
+
+
+# CN distribution — Chromosome 8
+
+plot_cnv(
+  "CNV_M1_HG19_8_2252866_2263484", 8,
+  "Four copies were common across several populations, with greater variability in ASW, LWK and YRI."
+)
+
+
+# CN r distribution — Chromosome 6
+
+plot_cnv(
+  "CNV_M1_HG19_6_22050767_22054087", 6,
+  "Approximately half of CHB, CHS and JPT individuals carried zero copies."
+)
+
+
+# CN distribution — Chromosome 21
+
+plot_cnv(
+  "CNV_M1_HG19_21_23654850_23666395", 21,
+  "Single-copy states were particularly common among CHS and JPT individuals."
+)
+
+
+# three most significant CNV regions
+
+region_summary <- top_region_data %>%
+  group_by(CNV_Region) %>%
+  summarise(
+    Minimum_CN = min(Copy_Number),
+    Maximum_CN = max(Copy_Number),
+    Mean_CN = round(mean(Copy_Number), 2),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    top_regions %>%
+      dplyr::select(cnv_id, chromosome, BH_Adjusted),
+    by = c("CNV_Region" = "cnv_id")
+  ) %>%
+  arrange(BH_Adjusted) %>%
+  mutate(BH_Adjusted = format(BH_Adjusted, scientific = TRUE, digits = 3))
+#REStul  table
+kable(
+  region_summary,
+  col.names = c("CNV Region", "Min CN", "Max CN", "Mean CN",
+                "Chromosome", "Adjusted P-value"),
+  caption = "Characteristics of the three most significant CNV regions"
+)
+```
+
+## 8. Discussion and Limitations
+
+### Discussion
+
+CNV profiles showed some separation among superpopulations, although considerable overlap was observed. African populations (ASW, LWK, and YRI) exhibited greater within-population CNV diversity, which may reflect historical patterns of migration, genetic drift, and population bottlenecks.
+
+A total of 2,151 genomic regions showed significant differences in copy number distributions across populations. These results are consistent with Sudmant et al. (2015), who also reported differences in CNV distributions among geographically diverse populations. Further analysis is needed to determine how these regions affect gene expression and biological function.
+
+### Limitations
+
+Unequal sample sizes may have influenced statistical power and estimates of genetic diversity. The inclusion of only 14 populations also limits how well these findings represent worldwide genetic diversity. Additionally, CNV detection can be challenging in repetitive genomic regions, and individual copy number measurements could not be independently validated. Finally, this analysis could not determine which evolutionary processes contributed to the observed differences.
+
+### 10. Conclusion
+
+CNV profiles reflected differences among human populations, although most variation occurred within populations. African populations exhibited the highest levels of CNV diversity, and 2,151 of the 8,659 genomic regions analyzed (24.8%) showed significant differences across populations. Future research could explore the biological functions of these regions and compare population patterns observed using CNVs with those observed using SNPs.
+
+### 11. References
+
+Pös O, Radvanszky J, Buglyó G, Pös Z, Rusnakova D, Nagy B, Szemes T. DNA copy number variation: Main characteristics, evolutionary significance, and pathological aspects. Biomed J. 2021 Oct;44(5):548-559. doi: 10.1016/j.bj.2021.02.003. Epub 2021 Feb 13. PMID: 34649833; PMCID: PMC8640565. Handsaker, R. E., Van Doren, V., Berman, J. R., Genovese, G., Kashin, S., Boettger, L. M., & McCarroll, S. A. (2015). Large multiallelic copy number variations in humans. Nature Genetics, 47(3), 296–303. <https://doi.org/10.1038/ng.3200> Leffler, E. M., Band, G., Busby, G. B. J., Kivinen, K., Le, Q. S., Clarke, G. M., Bojang, K. A., Conway, D. J., Jallow, M., Sisay-Joof, F., Bougouma, E. C., Mangano, V. D., Modiano, D., Sirima, S. B., Achidi, E., Apinjoh, T. O., Marsh, K., Ndila, C. M., Peshu, N., … Malaria Genomic Epidemiology Network. (2017). Resistance to malaria through structural variation of red blood cell invasion receptors. Science, 356(6343), Article eaam6393. <https://doi.org/10.1126/science.aam6393> Weiss, L. A., Shen, Y., Korn, J. M., Arking, D. E., Miller, D. T., Fossdal, R., Saemundsen, E., Stefansson, H., Ferreira, M. A. R., Green, T., Platt, O. S., Ruderfer, D. M., Walsh, C. A., Altshuler, D., Chakravarti, A., Tanzi, R. E., Stefansson, K., Santangelo, S. L., Gusella, J. F., … Autism Consortium. (2008). Association between microdeletion and microduplication at 16p11.2 and autism. The New England Journal of Medicine, 358(7), 667–675. <https://doi.org/10.1056/NEJMoa075974> Zhang, F., Gu, W., Hurles, M. E., & Lupski, J. R. (2009). Copy number variation in human health, disease, and evolution. Annual Review of Genomics and Human Genetics, 10, 451–481. <https://doi.org/10.1146/annurev.genom.9.081307.164217>
